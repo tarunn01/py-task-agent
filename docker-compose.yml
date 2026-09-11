@@ -1,0 +1,70 @@
+# Dev-focused compose. Three services on one private network that Compose
+# creates automatically. Service names (db, redis) become DNS hostnames.
+
+services:
+  db:
+    image: postgres:16-alpine
+    # These three initialise the database on FIRST boot only. Once the volume
+    # exists, changing them here does nothing -- you must `down -v` to re-init.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-taskflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-taskflow_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-taskflow}
+    ports:
+      - "5434:5432" # 5432/5433 already taken on this machine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Marks the container "healthy" only once Postgres actually accepts
+    # connections. Without this, the api races it and init_db() dies.
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-taskflow} -d ${POSTGRES_DB:-taskflow}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379" # 6379 taken by another project
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  api:
+    build: .
+    ports:
+      - "8001:8000" # 8000 taken by landestate-app
+    # Supplies ANTHROPIC_API_KEY and anything else in .env
+    env_file:
+      - .env
+    # `environment` OVERRIDES `env_file` for the same key. This is what lets
+    # .env keep saying "localhost" (correct when you run uvicorn directly)
+    # while the container gets the compose hostnames.
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow_dev_pw}@db:5432/${POSTGRES_DB:-taskflow}
+      REDIS_URL: redis://redis:6379
+      # Windows bind mounts don't propagate inotify events into the container,
+      # so uvicorn's file watcher must poll instead of relying on events.
+      WATCHFILES_FORCE_POLLING: "true"
+    # Long form. Short form (`depends_on: [db]`) waits only for the container
+    # to START, not for Postgres to be READY -- which is the actual problem.
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Bind mount: container reads your laptop's source instead of the copy
+    # baked into the image, so --reload sees edits without a rebuild.
+    # Installed packages live in /usr/local/lib/... so they aren't shadowed.
+    volumes:
+      - .:/app
+    # Overrides the Dockerfile CMD to add --reload for development.
+    command: [ "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload" ]
+
+volumes:
+  pgdata:
